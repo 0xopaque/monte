@@ -1234,6 +1234,7 @@ fn perp_modify_sends_total_orig_qty_and_handles_racing_pre_modify_fills() {
         step_size: "0.001".into(),
         min_qty: Some("0.001".into()),
         min_notional: Some("100".into()),
+        tradfi: false,
     };
     let units = OrderUnits::from_definition(&def).unwrap();
     let signer = BinanceSigner::new("k".into(), "s".into()).unwrap();
@@ -1419,6 +1420,7 @@ fn perp_in_flight_modify_during_recovery_queries_parent_only_and_rejects_child()
         step_size: "0.001".into(),
         min_qty: Some("0.001".into()),
         min_notional: Some("100".into()),
+        tradfi: false,
     };
     let units = OrderUnits::from_definition(&def).unwrap();
     let signer = BinanceSigner::new("k".into(), "s".into()).unwrap();
@@ -1508,6 +1510,7 @@ fn bnb_commission_falls_back_to_default_fee_schedule_and_spot_uid_is_fetched() {
         step_size: "0.00001".into(),
         min_qty: Some("0.00001".into()),
         min_notional: Some("5".into()),
+        tradfi: false,
     };
     let units = OrderUnits::from_definition(&def).unwrap();
     let signer = BinanceSigner::new("k".into(), "s".into()).unwrap();
@@ -1524,6 +1527,33 @@ fn bnb_commission_falls_back_to_default_fee_schedule_and_spot_uid_is_fetched() {
     // Spot BTCUSDT default fee is 10 bps: 80_000 * 0.01 * 10 / 10_000 = 0.80 USDT.
     let fee = orders.fee_in_quote(0.001, Some("BNB"), 80_000.0, 0.01, true);
     assert!((fee - 0.80).abs() < 1e-9, "expected 0.80 fallback fee, got {fee}");
+
+    // A session opened on a definition, as live startup opens one, falls
+    // back to that market's schedule: a TradFi perpetual 0 / 4 bps, a crypto
+    // perpetual 2 / 5. 200 * 1 * 4 / 10_000 = 0.08 USDT.
+    for (symbol, tradfi, maker, taker) in [
+        ("NVDAUSDT", true, 0.0, 0.08),
+        ("BTCUSDT", false, 0.04, 0.10),
+    ] {
+        let perp = MarketDefinition {
+            instrument: format!("BINANCE.{symbol}P"),
+            category: Category::Perp,
+            symbol: symbol.into(),
+            base: symbol.trim_end_matches("USDT").into(),
+            tradfi,
+            ..def.clone()
+        };
+        let mut session = BinanceOrders::for_definition(
+            &perp,
+            OrderUnits::from_definition(&perp).unwrap(),
+            BinanceSigner::new("k".into(), "s".into()).unwrap(),
+            89,
+        );
+        let fee = session.fee_in_quote(0.001, Some("BNB"), 200.0, 1.0, true);
+        assert!((fee - maker).abs() < 1e-9, "{symbol} maker fallback {fee}");
+        let fee = session.fee_in_quote(0.001, Some("BNB"), 200.0, 1.0, false);
+        assert!((fee - taker).abs() < 1e-9, "{symbol} taker fallback {fee}");
+    }
 
     let fake = FakeBinance::start(Category::Spot);
     let uid = fetch_spot_account_uid(&fake.rest_url, "test_key", "test_secret").unwrap();
@@ -1745,6 +1775,7 @@ fn perp_orders_with_modify_in_flight(
         step_size: "0.001".into(),
         min_qty: Some("0.001".into()),
         min_notional: Some("100".into()),
+        tradfi: false,
     };
     let mut orders = BinanceOrders::new(
         InstrumentId::from("BINANCE.BTCUSDTP"),
@@ -1968,6 +1999,7 @@ fn spot_orders_machine() -> super::orders::BinanceOrders {
         step_size: "0.001".into(),
         min_qty: Some("0.001".into()),
         min_notional: Some("100".into()),
+        tradfi: false,
     };
     let units = OrderUnits::from_definition(&def).unwrap();
     let signer = BinanceSigner::new("k".into(), "s".into()).unwrap();

@@ -63,6 +63,19 @@ pub fn recorded_base_asset(market_data_root: &Path, instrument: &str) -> Result<
     Ok(recorded(market_data_root, instrument)?.and_then(|(_, _, found, _)| base_asset(&found)))
 }
 
+/// The market definition `instrument`'s newest segment header carries, as
+/// raw JSON. `None` for a market with no recording, one recorded before its
+/// venue wrote definitions, or one on a venue [`recorded_size_rules`] does
+/// not read (such as Gate and KuCoin), whatever its headers carry.
+pub fn recorded_definition(market_data_root: &Path, instrument: &str) -> Result<Option<Value>> {
+    Ok(
+        recorded(market_data_root, instrument)?.and_then(|(_, _, found, _)| match found {
+            RecordedMarket::Definition(definition) => Some(definition),
+            RecordedMarket::Legacy(_) => None,
+        }),
+    )
+}
+
 fn base_asset(found: &RecordedMarket<Value, Value>) -> Option<String> {
     match found {
         RecordedMarket::Definition(definition) => definition["base"].as_str().map(str::to_owned),
@@ -427,6 +440,47 @@ mod tests {
         );
         assert_eq!(recorded_base_asset(&root, "PERPL.BTCAUSDP").unwrap(), None);
         assert_eq!(recorded_base_asset(&root, "KURU2.NONEUSDC").unwrap(), None);
+        assert_eq!(
+            recorded_definition(&root, "KURU2.MONUSDC").unwrap().unwrap()["base"],
+            json!("MON")
+        );
+        assert_eq!(recorded_definition(&root, "PERPL.BTCAUSDP").unwrap(), None);
+    }
+
+    /// A Binance TradFi perpetual's recorded header carries `tradfi`, which
+    /// its simulation's default fees are chosen by; a crypto perpetual's
+    /// does not.
+    #[test]
+    fn a_binance_header_tells_a_tradfi_perpetual() {
+        let root = scratch("binance_recorded_definition");
+        for (symbol, tradfi) in [("NVDAUSDT", true), ("BTCUSDT", false)] {
+            let definition = monte_venues::binance::MarketDefinition {
+                schema_version: monte_venues::binance::DEFINITION_SCHEMA_VERSION,
+                instrument: format!("BINANCE.{symbol}P"),
+                category: monte_venues::binance::Category::Perp,
+                symbol: symbol.to_owned(),
+                base: symbol.trim_end_matches("USDT").to_owned(),
+                quote: "USDT".to_owned(),
+                tick_size: "0.01".to_owned(),
+                step_size: "0.001".to_owned(),
+                min_qty: None,
+                min_notional: None,
+                tradfi,
+            };
+            write_segment(
+                &root.join(format!("binance/usdm/events/{symbol}/2026/12/11/1_2.avro")),
+                &serde_json::to_value(&definition).unwrap(),
+            );
+        }
+        let fees = |instrument: &str| {
+            let definition = recorded_definition(&root, instrument).unwrap();
+            assert!(definition.is_some(), "{instrument} is recorded");
+            monte_venues::fees::recorded_fee_bps(instrument, definition.as_ref())
+                .map(|fees| (fees.maker_bps(), fees.taker_bps()))
+        };
+        assert_eq!(fees("BINANCE.NVDAUSDTP"), Some((0.0, 4.0)));
+        assert_eq!(fees("BINANCE.BTCUSDTP"), Some((2.0, 5.0)));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

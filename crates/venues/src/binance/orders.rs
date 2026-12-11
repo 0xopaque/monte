@@ -24,13 +24,13 @@ mod settle;
 
 pub(crate) use settle::{RestOrderStatus, RestTrade};
 
-use super::Category;
+use super::{Category, MarketDefinition};
 use super::signing::BinanceSigner;
 use super::units::OrderUnits;
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
-    CancelOrderRequest, ExecutionError, FillLiquidity, OrderEvent, RejectReason,
+    CancelOrderRequest, ExecutionError, FeeBps, FillLiquidity, OrderEvent, RejectReason,
     ReplaceOrderRequest, SubmitOrderRequest,
 };
 use serde_json::{Value, json};
@@ -146,6 +146,10 @@ pub(crate) struct BinanceOrders {
     /// sell, minus any base-denominated commissions).
     pub(crate) spot_base_balance_delta: f64,
     pub(crate) warned_foreign_fee_asset: bool,
+    /// The fee schedule a fill whose commission is in a third asset is
+    /// booked at: the instrument's default, or its definition's
+    /// ([`crate::fees::binance_fee_bps`]) once the session has it.
+    pub(crate) fallback_fees: Option<FeeBps>,
     pub(crate) needs_recovery: Option<String>,
 }
 
@@ -161,6 +165,7 @@ impl BinanceOrders {
         signer: BinanceSigner,
         run_id_seed: u64,
     ) -> Self {
+        let fallback_fees = crate::fees::default_fee_bps(instrument.as_str());
         Self {
             instrument,
             category,
@@ -183,8 +188,32 @@ impl BinanceOrders {
             spot_starting_base_balance: 0.0,
             spot_base_balance_delta: 0.0,
             warned_foreign_fee_asset: false,
+            fallback_fees,
             needs_recovery: None,
         }
+    }
+
+    /// A session on `definition`'s market, as live startup opens one: the
+    /// fallback fees are the definition's ([`crate::fees::binance_fee_bps`]),
+    /// so a TradFi perpetual's are its own.
+    pub(crate) fn for_definition(
+        definition: &MarketDefinition,
+        units: OrderUnits,
+        signer: BinanceSigner,
+        run_id_seed: u64,
+    ) -> Self {
+        let mut orders = Self::new(
+            InstrumentId::from(definition.instrument.as_str()),
+            definition.category,
+            definition.symbol.clone(),
+            definition.base.clone(),
+            definition.quote.clone(),
+            units,
+            signer,
+            run_id_seed,
+        );
+        orders.fallback_fees = crate::fees::binance_fee_bps(definition);
+        orders
     }
 
     pub(crate) fn take_needs_recovery(&mut self) -> Option<String> {
@@ -821,7 +850,8 @@ impl BinanceOrders {
             Some(a) if a.eq_ignore_ascii_case(&self.quote) => commission,
             Some(a) if a.eq_ignore_ascii_case(&self.base) => commission * price,
             Some(other) => {
-                let fallback = crate::fees::default_fee_bps(self.instrument.as_str())
+                let fallback = self
+                    .fallback_fees
                     .map(|fees| {
                         let liquidity = if is_maker {
                             FillLiquidity::Passive

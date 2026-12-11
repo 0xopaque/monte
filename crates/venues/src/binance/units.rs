@@ -172,6 +172,7 @@ mod tests {
             step_size: step.into(),
             min_qty: min_qty.map(str::to_owned),
             min_notional: min_notional.map(str::to_owned),
+            tradfi: false,
         }
     }
 

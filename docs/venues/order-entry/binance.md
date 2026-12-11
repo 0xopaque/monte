@@ -74,7 +74,8 @@ and User Data Streams.
 - Disable BNB fee discounts on strategy accounts so fees are always denominated
   in base or quote. If a fill still reports commission in a third asset (such
   as `BNB`), the adapter logs a warning and falls back to the venue's default
-  fee schedule rather than silently booking zero fees.
+  fee schedule rather than silently booking zero fees: 0 bps maker / 4 bps
+  taker on a TradFi perpetual, as its definition tells.
 - Because Binance fills report their own fees (`fills_report_fees: true`),
   `maker_fee_bps` and `taker_fee_bps` are rejected in `runtime.json`.
 
@@ -110,6 +111,14 @@ At startup, before trading:
    symbol. Cancels any orders resting on the configured symbol and confirms
    none remain (`resting_at_startup`).
 5. Reads the starting position / base balance and opens the WebSocket session(s).
+
+**TradFi perpetuals need a one-time agreement.** Before a USD-M account can
+trade a TradFi perpetual (`contractType` `TRADIFI_PERPETUAL`, such as
+`NVDAUSDT`), its holder must accept Binance's TradFi Perps agreement, in the
+Binance app or with `POST /fapi/v1/stock/contract`. The checks above all pass
+without it, then every order is rejected with `-4411` ("Please sign
+TradFi-Perps agreement contract"). Monte does not sign it: accepting terms is
+the account holder's decision. Sign it once per account before going live.
 
 On graceful shutdown (`shutdown_grace_secs`, default `10` s), the strategy sends
 cancel-all for the symbol and waits for every open order to end. If orders

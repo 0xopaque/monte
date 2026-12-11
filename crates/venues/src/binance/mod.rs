@@ -36,7 +36,7 @@ pub const DEFAULT_SPOT_WS_API_URL: &str = "wss://ws-api.binance.com:443/ws-api/v
 pub const DEFAULT_USDM_WS_API_URL: &str = "wss://ws-fapi.binance.com/ws-fapi/v1";
 pub const DEFAULT_USDM_USER_STREAM_URL: &str = "wss://fstream.binance.com/private/ws";
 /// Bumped when [`MarketDefinition`] changes shape.
-pub const DEFINITION_SCHEMA_VERSION: u32 = 2;
+pub const DEFINITION_SCHEMA_VERSION: u32 = 3;
 
 /// A Binance deployment: mainnet is production.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,6 +150,11 @@ pub struct MarketDefinition {
     /// as Binance writes it. Absent from definitions before schema 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_notional: Option<String>,
+    /// A USD-M TradFi perpetual (`contractType` `TRADIFI_PERPETUAL`), which
+    /// pays its own fee schedule. Written only when true, so every other
+    /// market's definition reads as before; absent before schema 3.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tradfi: bool,
 }
 
 impl MarketDefinition {
@@ -173,6 +178,9 @@ pub fn instrument_id(market: &MarketId) -> Result<String, String> {
     })
 }
 
+/// The USD-M `contractType` of a TradFi perpetual.
+const TRADFI_PERPETUAL: &str = "TRADIFI_PERPETUAL";
+
 /// An `exchangeInfo` response, spot (`/api/v3`) or USD-M (`/fapi/v1`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct ExchangeInfo {
@@ -187,7 +195,8 @@ pub struct SymbolInfo {
     pub status: Option<String>,
     pub base_asset: String,
     pub quote_asset: String,
-    /// USD-M only: `PERPETUAL`, or a delivery contract's quarter.
+    /// USD-M only: `PERPETUAL`, `TRADIFI_PERPETUAL` (stock, ETF, index and
+    /// commodity perps), or a delivery contract's quarter.
     #[serde(default)]
     pub contract_type: Option<String>,
     /// USD-M only.
@@ -252,7 +261,13 @@ pub fn resolve(
                     )
                 })?;
             if market.category == Category::Perp {
-                if info.contract_type.as_deref() != Some("PERPETUAL") {
+                // USD-M stock, ETF, index and commodity perps are
+                // `TRADIFI_PERPETUAL`. Same stream, same margin asset, not a
+                // dated future. Dated quarters stay refused.
+                if !matches!(
+                    info.contract_type.as_deref(),
+                    Some("PERPETUAL" | TRADFI_PERPETUAL)
+                ) {
                     return Err(format!(
                         "Binance USD-M {} is a {:?} contract, not a perpetual",
                         market.symbol, info.contract_type
@@ -277,6 +292,7 @@ pub fn resolve(
                 step_size: info.filter("LOT_SIZE", "stepSize")?,
                 min_qty: info.optional_filter("LOT_SIZE", "minQty"),
                 min_notional: info.min_notional(market.category),
+                tradfi: info.contract_type.as_deref() == Some(TRADFI_PERPETUAL),
             })
         })
         .collect()
@@ -532,7 +548,7 @@ mod tests {
         assert_eq!(
             definition,
             MarketDefinition {
-                schema_version: 2,
+                schema_version: 3,
                 instrument: "BINANCE.MONUSDTP".to_owned(),
                 category: Category::Perp,
                 symbol: "MONUSDT".to_owned(),
@@ -542,6 +558,7 @@ mod tests {
                 step_size: "1".to_owned(),
                 min_qty: Some("1".to_owned()),
                 min_notional: None,
+                tradfi: false,
             }
         );
         assert_eq!(definition.instrument_symbol(), "MONUSDTP");
@@ -590,6 +607,52 @@ mod tests {
         .unwrap();
         assert_eq!(defs[0].min_notional.as_deref(), Some("5.00000000"));
         assert_eq!(defs[1].min_notional.as_deref(), Some("100"));
+    }
+
+    #[test]
+    fn a_tradfi_perpetual_resolves_like_a_perpetual() {
+        // USD-M stock, ETF, index and commodity perps list as
+        // `TRADIFI_PERPETUAL`: same stream and margin asset, not dated.
+        let perp_info: ExchangeInfo = serde_json::from_value(json!({
+            "symbols": [{
+                "symbol": "NVDAUSDT",
+                "status": "TRADING",
+                "contractType": "TRADIFI_PERPETUAL",
+                "baseAsset": "NVDA",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let defs = resolve(&[market(Category::Perp, "NVDAUSDT")], &spot(), &perp_info).unwrap();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].instrument_symbol(), "NVDAUSDTP");
+        assert_eq!(defs[0].tick_size, "0.01");
+        assert_eq!(defs[0].step_size, "0.001");
+        assert_eq!(defs[0].min_qty.as_deref(), Some("0.001"));
+        assert_eq!(defs[0].min_notional.as_deref(), Some("5"));
+        assert!(defs[0].tradfi);
+
+        // Only a TradFi perpetual's definition carries the flag, so every
+        // other market's header reads as before.
+        let header = serde_json::to_value(&defs[0]).unwrap();
+        assert_eq!(header["tradfi"], json!(true));
+        let crypto = resolve(&[market(Category::Perp, "MONUSDT")], &spot(), &perp()).unwrap();
+        assert!(!crypto[0].tradfi);
+        let header = serde_json::to_value(&crypto[0]).unwrap();
+        assert!(header.get("tradfi").is_none(), "{header}");
+        let read: MarketDefinition = serde_json::from_value(header).unwrap();
+        assert!(!read.tradfi);
+
+        // A different margin asset is still refused for the new type.
+        let mut coin_margined = perp_info.clone();
+        coin_margined.symbols[0].margin_asset = Some("BTC".to_owned());
+        assert!(resolve(&[market(Category::Perp, "NVDAUSDT")], &spot(), &coin_margined).is_err());
     }
 
     #[test]

@@ -154,16 +154,10 @@ fn start(
     )
     .map_err(|e| e.message().to_owned())?;
 
-    let mut orders = BinanceOrders::new(
-        config.instrument.clone(),
-        config.category,
-        config.symbol.clone(),
-        definition.base.clone(),
-        definition.quote.clone(),
-        units,
-        signer_orders,
-        now_timestamp_ns(),
-    );
+    // The definition's instrument was checked against the configuration
+    // above, and its category and symbol are the ones asked for.
+    let mut orders =
+        BinanceOrders::for_definition(&definition, units, signer_orders, now_timestamp_ns());
 
     let session_start_ms = rest.adjusted_now_ms();
     let (ws_api, user_stream) = runtime.block_on(async {

@@ -24,6 +24,12 @@ pub const LIGHTER_PREMIUM_FEE_BPS: FeeBps = FeeBps::from_const_bps(0.4, 2.8);
 pub const LIGHTER_STANDARD_FEE_BPS: FeeBps = FeeBps::from_const_bps(0.0, 0.0);
 pub const LIGHTER_PLUS_FEE_BPS: FeeBps = FeeBps::from_const_bps(1.5, 1.5);
 
+/// Binance's regular-user USDⓈ-M TradFi perpetual rates, 0 bps maker / 4 bps
+/// taker (binance.com/en/support/announcement, "Binance Futures Updates
+/// Trading Fee Discount for TradFi Perps", 2026-11-04): a promotion "until
+/// further notice", so give fees in the simulation spec to model another.
+pub const BINANCE_TRADFI_FEE_BPS: FeeBps = FeeBps::from_const_bps(0.0, 4.0);
+
 const fn bps(maker: f64, taker: f64) -> Option<FeeBps> {
     Some(FeeBps::from_const_bps(maker, taker))
 }
@@ -86,6 +92,36 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // earn it as a negative maker fee (rebate), before any protocol cut.
         univ3::definition::VENUE | univ4::definition::VENUE => clmm_pool_fees(symbol),
         _ => None,
+    }
+}
+
+/// A Binance market's default fees, from its definition: a TradFi perpetual
+/// pays [`BINANCE_TRADFI_FEE_BPS`], which its symbol alone cannot tell.
+pub fn binance_fee_bps(definition: &binance::MarketDefinition) -> Option<FeeBps> {
+    if definition.tradfi {
+        Some(BINANCE_TRADFI_FEE_BPS)
+    } else {
+        default_fee_bps(&definition.instrument)
+    }
+}
+
+/// `instrument`'s default fees, given the market definition its recording
+/// carries, if any, as raw JSON: [`default_fee_bps`], unless the definition
+/// says the market pays a schedule its symbol cannot tell (a Binance TradFi
+/// perpetual).
+pub fn recorded_fee_bps(
+    instrument: &str,
+    definition: Option<&serde_json::Value>,
+) -> Option<FeeBps> {
+    let canonical = monte_core::canonical_id(instrument);
+    let binance_tradfi = canonical
+        .split_once('.')
+        .is_some_and(|(venue, _)| venue == binance::VENUE)
+        && definition.is_some_and(|definition| definition["tradfi"] == true);
+    if binance_tradfi {
+        Some(BINANCE_TRADFI_FEE_BPS)
+    } else {
+        default_fee_bps(instrument)
     }
 }
 
@@ -157,6 +193,50 @@ mod tests {
         ] {
             assert_eq!(fees(instrument), Some(expected), "{instrument}");
         }
+    }
+
+    /// A Binance TradFi perpetual pays its own schedule, 0 / 4 bps, which its
+    /// definition tells and its symbol does not; a crypto perpetual still
+    /// pays 2 / 5 bps.
+    #[test]
+    fn a_binance_tradfi_perpetual_pays_its_own_fees() {
+        let definition = |symbol: &str, tradfi: bool| binance::MarketDefinition {
+            schema_version: binance::DEFINITION_SCHEMA_VERSION,
+            instrument: format!("BINANCE.{symbol}P"),
+            category: binance::Category::Perp,
+            symbol: symbol.to_owned(),
+            base: symbol.trim_end_matches("USDT").to_owned(),
+            quote: "USDT".to_owned(),
+            tick_size: "0.01".to_owned(),
+            step_size: "0.001".to_owned(),
+            min_qty: None,
+            min_notional: None,
+            tradfi,
+        };
+        let pair = |fees: Option<FeeBps>| fees.map(|fees| (fees.maker_bps(), fees.taker_bps()));
+        let nvda = definition("NVDAUSDT", true);
+        let btc = definition("BTCUSDT", false);
+        assert_eq!(pair(binance_fee_bps(&nvda)), Some((0.0, 4.0)));
+        assert_eq!(pair(binance_fee_bps(&btc)), Some((2.0, 5.0)));
+
+        // The same, read from each market's recorded header.
+        let header =
+            |definition: &binance::MarketDefinition| serde_json::to_value(definition).unwrap();
+        assert_eq!(
+            pair(recorded_fee_bps("BINANCE.NVDAUSDTP", Some(&header(&nvda)))),
+            Some((0.0, 4.0))
+        );
+        assert_eq!(
+            pair(recorded_fee_bps("BINANCE.BTCUSDTP", Some(&header(&btc)))),
+            Some((2.0, 5.0))
+        );
+        // Without a recording, the symbol is all there is.
+        assert_eq!(pair(recorded_fee_bps("BINANCE.NVDAUSDTP", None)), Some((2.0, 5.0)));
+        // The flag means nothing on another venue.
+        assert_eq!(
+            pair(recorded_fee_bps("OKX.BTCUSDTP", Some(&serde_json::json!({"tradfi": true})))),
+            Some((2.0, 5.0))
+        );
     }
 
     /// KURU1 recordings, archived under `KURU`, still simulate.

@@ -200,7 +200,10 @@ default maker/taker fees from `monte_venues::fees` when omitted):
 - **Known limits:** simulated orders never impact the real order book, on-chain
   KURU2 gas is not metered in live-sim, and venue order size rules are not
   queried from exchange APIs (pass `size_steps` / `min_order_notionals` in
-  `--sim-config` to enforce them).
+  `--sim-config` to enforce them). Default fees come from the instrument ID
+  alone, with no market definition: a Binance TradFi perpetual (such as
+  `BINANCE.NVDAUSDTP`) defaults to the crypto perpetual's 2 / 5 bps, so give
+  its 0 / 4 in `fees_bps`.
 
 ## Live Mode
 

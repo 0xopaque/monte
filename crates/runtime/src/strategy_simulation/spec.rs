@@ -4,13 +4,14 @@ use monte_core::fees::{MAX_FEE_BPS, valid_fee_bps};
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
-use monte_market_data::replay::{recorded_base_asset, recorded_size_rules};
+use monte_market_data::replay::{recorded_base_asset, recorded_definition, recorded_size_rules};
 use monte_simulator::{
     LighterAccountType, OrderBookExchangeSimulator, SimulatorClock, supports_venue_time,
 };
 use monte_strategy::OrderSizeRules;
 use monte_venues::fees::{
     LIGHTER_PLUS_FEE_BPS, LIGHTER_PREMIUM_FEE_BPS, LIGHTER_STANDARD_FEE_BPS, default_fee_bps,
+    recorded_fee_bps,
 };
 use monte_venues::hyperliquid;
 use anyhow::{Context, Result, bail};
@@ -159,7 +160,7 @@ impl SimulationSpec {
         };
         spec.validate_with_registry(validation_registry)?;
         let order_rules = spec.resolve_order_rules()?;
-        let fees = resolve_fees(&spec.simulators, &raw.fees_bps)?;
+        let fees = resolve_recorded_fees(&spec.simulators, &raw.fees_bps, &spec.market_data_root)?;
         let simulated: BTreeSet<&InstrumentId> = spec
             .simulators
             .iter()
@@ -300,6 +301,7 @@ impl SimulationSpec {
 /// it, else from the instrument's default (or Lighter's `account_type` tier
 /// default). An instrument with no default must give both: simulating it at
 /// zero fees would overstate its PnL unnoticed.
+#[cfg(test)]
 fn resolve_fees(
     simulators: &[SimulatorSpec],
     overrides: &BTreeMap<InstrumentId, FeeBpsSpec>,
@@ -309,6 +311,28 @@ fn resolve_fees(
             .iter()
             .map(|simulator| (&simulator.instrument, simulator.account_type)),
         overrides,
+        |instrument| Ok(default_fee_bps(instrument.as_str())),
+    )
+}
+
+/// As `resolve_fees`, with each default read from the instrument's recording
+/// under `market_data_root` where its definition tells a schedule its symbol
+/// cannot (a Binance TradFi perpetual; `monte_venues::fees::recorded_fee_bps`).
+fn resolve_recorded_fees(
+    simulators: &[SimulatorSpec],
+    overrides: &BTreeMap<InstrumentId, FeeBpsSpec>,
+    market_data_root: &Path,
+) -> Result<BTreeMap<InstrumentId, FeeBps>> {
+    resolve_fees_by_instrument(
+        simulators
+            .iter()
+            .map(|simulator| (&simulator.instrument, simulator.account_type)),
+        overrides,
+        |instrument| {
+            let definition = recorded_definition(market_data_root, instrument.as_str())
+                .with_context(|| format!("failed to read {instrument}'s recorded definition"))?;
+            Ok(recorded_fee_bps(instrument.as_str(), definition.as_ref()))
+        },
     )
 }
 
@@ -322,12 +346,14 @@ pub(crate) fn resolve_fees_for_instruments<'a>(
     resolve_fees_by_instrument(
         instruments.into_iter().map(|instrument| (instrument, None)),
         overrides,
+        |instrument| Ok(default_fee_bps(instrument.as_str())),
     )
 }
 
 fn resolve_fees_by_instrument<'a>(
     instruments: impl IntoIterator<Item = (&'a InstrumentId, Option<AccountTypeSpec>)>,
     overrides: &BTreeMap<InstrumentId, FeeBpsSpec>,
+    default_fees: impl Fn(&InstrumentId) -> Result<Option<FeeBps>>,
 ) -> Result<BTreeMap<InstrumentId, FeeBps>> {
     let simulated: BTreeMap<&InstrumentId, Option<AccountTypeSpec>> =
         instruments.into_iter().collect();
@@ -342,7 +368,7 @@ fn resolve_fees_by_instrument<'a>(
                 Some(AccountTypeSpec::Premium) => Some(LIGHTER_PREMIUM_FEE_BPS),
                 Some(AccountTypeSpec::Standard) => Some(LIGHTER_STANDARD_FEE_BPS),
                 Some(AccountTypeSpec::Plus) => Some(LIGHTER_PLUS_FEE_BPS),
-                None => default_fee_bps(instrument.as_str()),
+                None => default_fees(instrument)?,
             };
             let side = |given: Option<f64>, default: Option<f64>, name: &str| {
                 let bps = given.or(default).with_context(|| {
@@ -1187,6 +1213,102 @@ mod tests {
             fees[&InstrumentId::from("NOWHERE.BTCUSD")],
             FeeBps::new(1.0, 3.0).unwrap()
         );
+    }
+
+    /// A Binance TradFi perpetual's recording says it is one, so a
+    /// simulation charges it 0 / 4 bps where a crypto perpetual pays 2 / 5;
+    /// overriding one side keeps the recorded default for the other.
+    #[test]
+    fn a_recorded_binance_tradfi_perpetual_pays_its_own_default_fees() {
+        let dir = test_dir("binance-tradfi-fees");
+        let root = dir.join("market_data");
+        for (symbol, tradfi) in [("NVDAUSDT", true), ("BTCUSDT", false)] {
+            let definition = monte_venues::binance::MarketDefinition {
+                schema_version: monte_venues::binance::DEFINITION_SCHEMA_VERSION,
+                instrument: format!("BINANCE.{symbol}P"),
+                category: monte_venues::binance::Category::Perp,
+                symbol: symbol.to_owned(),
+                base: symbol.trim_end_matches("USDT").to_owned(),
+                quote: "USDT".to_owned(),
+                tick_size: "0.01".to_owned(),
+                step_size: "0.001".to_owned(),
+                min_qty: None,
+                min_notional: None,
+                tradfi,
+            };
+            write_header_segment(
+                &root.join(format!("binance/usdm/events/{symbol}/2026/12/11/1_2.avro")),
+                &serde_json::to_string(&definition).unwrap(),
+            );
+        }
+        std::fs::write(dir.join("strategy.json"), minimal_strategy_json()).unwrap();
+        let simulation_path = dir.join("simulation.json");
+        std::fs::write(
+            &simulation_path,
+            serde_json::json!({
+                "strategy_path": "strategy.json",
+                "market_data_root": root,
+                "instruments": ["KURU1.MONUSDC", "BINANCE.NVDAUSDTP", "BINANCE.BTCUSDTP"],
+                "start_ns": 1,
+                "end_ns": 2,
+                "default_tick_size": 0.01,
+                "simulators": [
+                    {"instrument": "KURU1.MONUSDC"},
+                    {"instrument": "BINANCE.NVDAUSDTP"},
+                    {"instrument": "BINANCE.BTCUSDTP"}
+                ],
+                "fees_bps": {"BINANCE.NVDAUSDTP": {"taker": 3.0}},
+                "output": {"actions_csv": "actions.csv", "responses_csv": "responses.csv"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let spec = SimulationSpec::from_path(&simulation_path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let spec = spec.unwrap();
+        let fees = |instrument: &str| {
+            let fees = spec.fees[&InstrumentId::from(instrument)];
+            (fees.maker_bps(), fees.taker_bps())
+        };
+        // The recorded TradFi maker default (0) is kept beside the override.
+        assert_eq!(fees("BINANCE.NVDAUSDTP"), (0.0, 3.0));
+        assert_eq!(fees("BINANCE.BTCUSDTP"), (2.0, 5.0));
+    }
+
+    /// `--live-sim` reads no recording, so a Binance TradFi perpetual's
+    /// default is its symbol's, 2 / 5 bps: its 0 / 4 must be given in
+    /// `fees_bps`, as `docs/operations/live-strategies.md` says.
+    #[test]
+    fn live_sim_needs_a_binance_tradfi_perpetual_s_fees_given() {
+        let nvda = InstrumentId::from("BINANCE.NVDAUSDTP");
+        let fees = resolve_fees_for_instruments([&nvda], &BTreeMap::new()).unwrap();
+        assert_eq!(fees[&nvda], FeeBps::new(2.0, 5.0).unwrap());
+        let overrides =
+            fee_overrides(serde_json::json!({"BINANCE.NVDAUSDTP": {"maker": 0.0, "taker": 4.0}}));
+        let fees = resolve_fees_for_instruments([&nvda], &overrides).unwrap();
+        assert_eq!(fees[&nvda], FeeBps::new(0.0, 4.0).unwrap());
+    }
+
+    /// A one-row segment at `path` whose header carries `definition`, as a
+    /// recorder writes one.
+    fn write_header_segment(path: &Path, definition: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let schema = apache_avro::Schema::parse_str(
+            r#"{"type":"record","name":"Row","fields":[{"name":"x","type":"long"}]}"#,
+        )
+        .unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = apache_avro::Writer::new(&schema, file);
+        writer
+            .add_user_metadata("market_definition".to_owned(), definition)
+            .unwrap();
+        writer
+            .append(apache_avro::types::Value::Record(vec![(
+                "x".to_owned(),
+                apache_avro::types::Value::Long(1),
+            )]))
+            .unwrap();
+        writer.flush().unwrap();
     }
 
     #[test]

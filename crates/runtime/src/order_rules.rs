@@ -319,6 +319,7 @@ mod tests {
             step_size: "0.00001000".into(),
             min_qty: Some("0.00001000".into()),
             min_notional: Some("5.00000000".into()),
+            tradfi: false,
         };
         let rules = binance_order_rules(&definition).unwrap();
         assert_eq!(rules.size_units, Some(100_000.0));

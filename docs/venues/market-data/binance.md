@@ -27,12 +27,19 @@ Order entry: [Binance Order Entry](../order-entry/binance.md).
 - **Native ID: category and symbol.** Spot and USD-M list the same symbols,
   so each market is named by both: `{"category": "spot", "symbol":
   "BTCUSDT"}` or `{"category": "perp", "symbol": "BTCUSDT"}`. `perp` is the
-  USD-M (quote-margined) perpetual.
+  USD-M (quote-margined) perpetual: `contractType` `PERPETUAL`, or
+  `TRADIFI_PERPETUAL` for a TradFi perpetual, whose underlying is a
+  traditional asset such as a stock, ETF, index, commodity or FX pair. The
+  resolver goes by `contractType`, not by the asset, and a TradFi perpetual
+  uses the same stream and margin asset. A dated quarter is not a `perp`.
 - **Instrument ID:** spot is the symbol (`BINANCE.BTCUSDT`), a perpetual the
   symbol and `P` (`BINANCE.BTCUSDTP`), from `crates/venues/src/binance.rs`,
   with no exceptions.
 - **Market definition:** each segment's header carries instrument, category,
   symbol, base, quote, tick size, and step size under `market_definition`.
+  From schema 3, a TradFi perpetual's also carries `"tradfi": true`, so a
+  simulation charges its own default fees (0 bps maker / 4 bps taker against
+  a crypto perpetual's 2 / 5); every other market's omits the field.
   Older segments name their market through their market directory's sidecar;
   see [Market Definitions](../../architecture/market-definitions.md).
 - **Units:** quantities are base units, so no `instrument-metadata.json`
